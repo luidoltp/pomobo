@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  COMPOSE_ANSI: never
+
+jobs:
+  php:
+    name: PHP 8.5 / SQLite / MariaDB
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Match container user to runner
+        run: |
+          echo "POMOBO_UID=$(id -u)" >> "$GITHUB_ENV"
+          echo "POMOBO_GID=$(id -g)" >> "$GITHUB_ENV"
+
+      - name: Validate pristine checkout
+        run: |
+          test -f composer.lock
+          test ! -e .env
+          test ! -e vendor
+          test ! -e database/database.sqlite
+
+      - name: Start PHP 8.5 and MariaDB
+        run: docker compose up -d --build --wait --wait-timeout 180
+
+      - name: Install locked Composer dependencies
+        run: docker compose exec -T app composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Run complete verification
+        run: docker compose exec -T app composer verify
+
+      - name: Container logs
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop containers
+        if: always()
+        run: docker compose down -v --remove-orphans
+
+  assets:
+    name: Production asset build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Match container user to runner
+        run: |
+          echo "POMOBO_UID=$(id -u)" >> "$GITHUB_ENV"
+          echo "POMOBO_GID=$(id -g)" >> "$GITHUB_ENV"
+
+      - name: Validate lockfile and clean dependency state
+        run: |
+          test -f package-lock.json
+          test ! -e node_modules
+
+      - name: Install locked Node dependencies
+        run: docker compose run --rm node npm ci
+
+      - name: Build production assets
+        run: docker compose run --rm node npm run build
+
+  e2e:
+    name: Playwright / Chromium, Mobile and Firefox
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Match container user to runner
+        run: |
+          echo "POMOBO_UID=$(id -u)" >> "$GITHUB_ENV"
+          echo "POMOBO_GID=$(id -g)" >> "$GITHUB_ENV"
+
+      - name: Install locked Node dependencies
+        run: docker compose run --rm node npm ci
+
+      - name: Start isolated E2E application
+        run: docker compose --profile e2e up -d --build --wait --wait-timeout 180 e2e-app
+
+      - name: Run complete Playwright suite
+        run: docker compose --profile e2e run --rm e2e
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-failure-artifacts
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: E2E application logs
+        if: failure()
+        run: docker compose --profile e2e logs --no-color e2e-app
+
+      - name: Stop containers
+        if: always()
+        run: docker compose --profile e2e down -v --remove-orphans
+
+  release:
+    name: FTP release / Browser installer
+    needs: [php, assets, e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Match container user to runner
+        run: |
+          echo "POMOBO_UID=$(id -u)" >> "$GITHUB_ENV"
+          echo "POMOBO_GID=$(id -g)" >> "$GITHUB_ENV"
+
+      - name: Build reproducible release archives
+        run: ./scripts/reproducible-release-check.sh ci
+
+      - name: Verify clean FTP release through browser installer
+        run: |
+          ./scripts/clean-release-check.sh dist/pomobo-ci-shared-root.zip de
+          ./scripts/clean-release-check.sh dist/pomobo-ci-shared-root.zip en
+          ./scripts/self-update-check.sh dist/pomobo-ci-shared-root.zip
+
+      - name: Upload verified release archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: pomobo-release-${{ github.sha }}
+          path: |
+            dist/pomobo-ci.zip
+            dist/pomobo-ci.zip.sha256
+            dist/pomobo-ci-shared-root.zip
+            dist/pomobo-ci-shared-root.zip.sha256
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14

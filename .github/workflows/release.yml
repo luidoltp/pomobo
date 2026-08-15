@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing immutable tag to package, for example v1.0.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  COMPOSE_ANSI: never
+  GH_TOKEN: ${{ github.token }}
+  REQUESTED_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+
+jobs:
+  package:
+    name: Tagged release packaging
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out exact release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REQUESTED_TAG }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Validate immutable semantic tag
+        shell: bash
+        run: |
+          if ! printf '%s\n' "$REQUESTED_TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
+            echo "Unsupported release tag: $REQUESTED_TAG" >&2
+            exit 2
+          fi
+          git show-ref --verify --quiet "refs/tags/$REQUESTED_TAG"
+          tag_commit="$(git rev-parse "$REQUESTED_TAG^{commit}")"
+          checkout_commit="$(git rev-parse HEAD)"
+          test "$tag_commit" = "$checkout_commit"
+          if gh release view "$REQUESTED_TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $REQUESTED_TAG already exists; refusing to modify it." >&2
+            exit 2
+          fi
+          {
+            echo "RELEASE_TAG=$REQUESTED_TAG"
+            echo "RELEASE_VERSION=${REQUESTED_TAG#v}"
+            echo "RELEASE_COMMIT=$tag_commit"
+          } >> "$GITHUB_ENV"
+
+      - name: Match container user to runner
+        run: |
+          echo "POMOBO_UID=$(id -u)" >> "$GITHUB_ENV"
+          echo "POMOBO_GID=$(id -g)" >> "$GITHUB_ENV"
+
+      - name: Build reproducible tagged archives
+        run: ./scripts/reproducible-release-check.sh "$RELEASE_VERSION"
+
+      - name: Normalize and verify checksums
+        shell: bash
+        run: |
+          standard="pomobo-$RELEASE_VERSION.zip"
+          shared="pomobo-$RELEASE_VERSION-shared-root.zip"
+          cd dist
+          sha256sum "$standard" > "$standard.sha256"
+          sha256sum "$shared" > "$shared.sha256"
+          sha256sum "$standard" "$shared" > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+
+      - name: Verify tagged package structure and metadata
+        shell: bash
+        run: |
+          standard="dist/pomobo-$RELEASE_VERSION.zip"
+          shared="dist/pomobo-$RELEASE_VERSION-shared-root.zip"
+          test "$(unzip -p "$standard" VERSION)" = "$RELEASE_VERSION"
+          test "$(unzip -p "$shared" _pomobo/VERSION)" = "$RELEASE_VERSION"
+          unzip -p "$standard" pomobo-release.json | grep -Fq "\"version\": \"$RELEASE_VERSION\""
+          unzip -p "$standard" pomobo-release.json | grep -Fq '"package_type": "standard"'
+          unzip -p "$shared" pomobo-release.json | grep -Fq "\"version\": \"$RELEASE_VERSION\""
+          unzip -p "$shared" pomobo-release.json | grep -Fq '"application": "pomobo"'
+          unzip -p "$shared" pomobo-release.json | grep -Fq '"package_type": "shared-root"'
+          unzip -p "$shared" pomobo-release.json | grep -Fq "\"commit\": \"$RELEASE_COMMIT\""
+          cmp <(unzip -p "$shared" pomobo-release.json) <(unzip -p "$shared" _pomobo/pomobo-release.json)
+          for entry in \
+            index.php .htaccess pomobo-release.json apple-touch-icon.png favicon.ico \
+            images/pomobo-logo.png pomobo-assets/icons/favicon-48.png \
+            pomobo-assets/icons/icon-192.png pomobo-assets/icons/icon-512.png \
+            pomobo-assets/icons/maskable-192.png pomobo-assets/icons/maskable-512.png \
+            service-worker.js _pomobo/.htaccess _pomobo/VERSION _pomobo/artisan \
+            _pomobo/vendor/autoload.php _pomobo/app/Http/Controllers/InstallController.php \
+            _pomobo/app/Http/Controllers/Admin/UpdateController.php \
+            _pomobo/app/Services/SharedHostingUpdateService.php; do
+            unzip -Z1 "$shared" "$entry" | grep -Fxq "$entry"
+          done
+          if unzip -Z1 "$shared" | grep -Eq '^icons/'; then
+            echo 'Reserved top-level icons directory found in shared-root package.' >&2
+            exit 1
+          fi
+          if unzip -Z1 "$shared" | grep -Eq '(^|/)(\.env|[^/]*\.sqlite|node_modules)(/|$)'; then
+            echo 'Persistent or development state found in shared-root package.' >&2
+            exit 1
+          fi
+
+      - name: Clean-install tagged shared-root package
+        run: |
+          archive="dist/pomobo-$RELEASE_VERSION-shared-root.zip"
+          ./scripts/clean-release-check.sh "$archive" de "$RELEASE_VERSION"
+          ./scripts/clean-release-check.sh "$archive" en "$RELEASE_VERSION"
+          ./scripts/self-update-check.sh "$archive"
+
+      - name: Retain verified release files as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pomobo-${{ env.RELEASE_VERSION }}
+          path: |
+            dist/pomobo-${{ env.RELEASE_VERSION }}.zip
+            dist/pomobo-${{ env.RELEASE_VERSION }}.zip.sha256
+            dist/pomobo-${{ env.RELEASE_VERSION }}-shared-root.zip
+            dist/pomobo-${{ env.RELEASE_VERSION }}-shared-root.zip.sha256
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Create GitHub Release without replacing existing releases
+        shell: bash
+        run: |
+          prerelease=()
+          case "$RELEASE_VERSION" in *-*) prerelease+=(--prerelease) ;; esac
+          gh release create "$RELEASE_TAG" \
+            "dist/pomobo-$RELEASE_VERSION.zip" \
+            "dist/pomobo-$RELEASE_VERSION-shared-root.zip" \
+            dist/SHA256SUMS.txt \
+            --verify-tag \
+            --title "Pomobo $RELEASE_TAG" \
+            --generate-notes \
+            "${prerelease[@]}"

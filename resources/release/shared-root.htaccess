@@ -1,0 +1,19 @@
+Options -Indexes
+DirectoryIndex index.php
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    RewriteRule "(^|/)\." - [F,L,NC]
+    RewriteRule "^_pomobo(?:/|$)" - [F,L,NC]
+
+    RewriteCond %{REQUEST_FILENAME} -d [OR]
+    RewriteCond %{REQUEST_FILENAME} -f
+    RewriteRule ^ - [L]
+
+    RewriteRule ^ index.php [L]
+</IfModule>
+
+<FilesMatch "^(?:composer\.(?:json|lock)|artisan|phpunit.*|\.env.*)$">
+    Require all denied
+</FilesMatch>

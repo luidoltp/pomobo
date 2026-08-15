@@ -1,0 +1,147 @@
+name: pomobo
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: "${POMOBO_UID:-1000}:${POMOBO_GID:-1000}"
+    environment:
+      HOME: /tmp
+    ports:
+      - "${POMOBO_APP_PORT:-8000}:8000"
+    volumes:
+      - .:/var/www/pomobo
+    networks:
+      default:
+        aliases:
+          - pomobo.test
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:8000/up') === false ? 1 : 0);"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 30s
+
+  mariadb:
+    image: mariadb:11.8
+    environment:
+      MARIADB_DATABASE: pomobo_test
+      MARIADB_USER: pomobo
+      MARIADB_PASSWORD: pomobo
+      MARIADB_ROOT_PASSWORD: pomobo-root
+    volumes:
+      - mariadb-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  node:
+    image: node:24-bookworm-slim
+    profiles: ["assets"]
+    user: "${POMOBO_UID:-1000}:${POMOBO_GID:-1000}"
+    working_dir: /var/www/pomobo
+    environment:
+      HOME: /tmp
+    ports:
+      - "${POMOBO_VITE_PORT:-5173}:5173"
+    volumes:
+      - .:/var/www/pomobo
+    command: ["npm", "run", "dev", "--", "--host=0.0.0.0"]
+
+  e2e-app:
+    profiles: ["e2e"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: "${POMOBO_UID:-1000}:${POMOBO_GID:-1000}"
+    working_dir: /var/www/pomobo
+    environment:
+      HOME: /tmp
+      APP_ENV: testing
+      APP_DEBUG: "false"
+      APP_KEY: "base64:MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+      APP_TIMEZONE: Europe/Vienna
+      CACHE_STORE: database
+      SESSION_DRIVER: database
+      SESSION_EXPIRE_ON_CLOSE: "true"
+      DB_CONNECTION: sqlite
+      DB_DATABASE: /tmp/pomobo-e2e.sqlite
+      POMOBO_E2E_TEST_NOW: "2026-01-05T12:00:00+01:00"
+    volumes:
+      - .:/var/www/pomobo
+    command:
+      - sh
+      - -c
+      - cd public && exec php -S 0.0.0.0:8000 ../vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:8000/up') === false ? 1 : 0);"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  e2e:
+    image: mcr.microsoft.com/playwright:v1.62.1-noble
+    profiles: ["e2e"]
+    user: "${POMOBO_UID:-1000}:${POMOBO_GID:-1000}"
+    working_dir: /var/www/pomobo
+    environment:
+      HOME: /tmp
+      PLAYWRIGHT_BASE_URL: http://e2e-app:8000
+    volumes:
+      - .:/var/www/pomobo
+    depends_on:
+      e2e-app:
+        condition: service_healthy
+    command: ["npm", "run", "e2e"]
+
+  release-app:
+    profiles: ["release"]
+    build:
+      context: .
+      dockerfile: docker/apache/Dockerfile
+      args:
+        POMOBO_UID: "${POMOBO_UID:-1000}"
+        POMOBO_GID: "${POMOBO_GID:-1000}"
+    working_dir: /srv/pomobo
+    volumes:
+      - "${POMOBO_RELEASE_ROOT:-/tmp/pomobo-release-not-set}:/srv/pomobo"
+    networks:
+      default:
+        aliases:
+          - pomobo-release.test
+    healthcheck:
+      test:
+        - CMD
+        - php
+        - -r
+        - "exit(@file_get_contents('http://127.0.0.1:8000/favicon.ico') === false ? 1 : 0);"
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  release-e2e:
+    image: mcr.microsoft.com/playwright:v1.62.1-noble
+    profiles: ["release"]
+    user: "${POMOBO_UID:-1000}:${POMOBO_GID:-1000}"
+    working_dir: /var/www/pomobo
+    environment:
+      HOME: /tmp
+      PLAYWRIGHT_BASE_URL: http://release-app:8000
+      POMOBO_UPDATE_FROM_VERSION: "${POMOBO_UPDATE_FROM_VERSION:-1.0.0-test.1}"
+    volumes:
+      - .:/var/www/pomobo
+    depends_on:
+      release-app:
+        condition: service_healthy
+    command: ["npx", "playwright", "test", "tests/e2e/installer.spec.ts", "--project=chromium"]
+
+volumes:
+  mariadb-data:

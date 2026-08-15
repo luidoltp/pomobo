@@ -1,0 +1,182 @@
+openapi: 3.1.0
+info:
+  title: Pomobo API
+  version: 1.0.0
+  description: >-
+    Versioned API for virtual pocket-money accounts. Money values are integer
+    cents. Transaction reads expose the current effective amount and note;
+    original values and writer revision history remain available in the web UI.
+servers:
+  - url: /api/v1
+security:
+  - bearerAuth: []
+paths:
+  /accounts:
+    get:
+      operationId: listAccounts
+      summary: List accounts accessible to the token
+      responses:
+        '200':
+          description: Authorized accounts with effective journal statistics
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Account' }
+              example:
+                data:
+                  - id: 1
+                    name: Pocket money
+                    currency: EUR
+                    archived: false
+                    balance_minor: 6500
+                    balance_cents: 6500
+                    income_cents: 10000
+                    expense_cents: 3500
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /accounts/{account}:
+    parameters:
+      - { $ref: '#/components/parameters/AccountId' }
+    get:
+      operationId: getAccount
+      summary: Get an accessible account
+      responses:
+        '200':
+          description: Account and effective journal statistics
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: '#/components/schemas/Account' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /accounts/{account}/balance:
+    parameters:
+      - { $ref: '#/components/parameters/AccountId' }
+    get:
+      operationId: getBalance
+      summary: Get effective account statistics
+      description: >-
+        income_cents and expense_cents use only current effective transaction
+        state. expense_cents is a positive magnitude. The invariant
+        income_cents - expense_cents = balance_cents always holds.
+      responses:
+        '200':
+          description: Effective balance, income, and expense in integer cents
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    allOf:
+                      - type: object
+                        required: [account_id, currency]
+                        properties:
+                          account_id: { type: integer, minimum: 1 }
+                          currency: { type: string, example: EUR }
+                      - { $ref: '#/components/schemas/AccountStatistics' }
+              example:
+                data:
+                  account_id: 1
+                  balance_minor: 6500
+                  balance_cents: 6500
+                  income_cents: 10000
+                  expense_cents: 3500
+                  currency: EUR
+        '404': { $ref: '#/components/responses/NotFound' }
+  /accounts/{account}/transactions:
+    parameters:
+      - { $ref: '#/components/parameters/AccountId' }
+    get:
+      operationId: listTransactions
+      responses:
+        '200':
+          description: Paginated journal entries using each transaction's current effective amount and note; administratively direct-deleted transactions are excluded
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      operationId: createTransaction
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string, maxLength: 191 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type, amount_minor]
+              properties:
+                type: { type: string, enum: [deposit, withdrawal] }
+                amount_minor: { type: integer, minimum: 1 }
+                note: { type: [string, 'null'], maxLength: 2000 }
+      responses:
+        '201':
+          description: Created transaction including effective amount, note, and new balance
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: Idempotency key payload conflict }
+        '422': { description: Validation error }
+        '429': { $ref: '#/components/responses/RateLimited' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    AccountId:
+      name: account
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+  schemas:
+    AccountStatistics:
+      type: object
+      required: [balance_minor, balance_cents, income_cents, expense_cents]
+      description: >-
+        Effective journal totals in integer cents. expense_cents is a positive
+        magnitude and income_cents - expense_cents always equals balance_cents.
+        balance_minor is retained for backward compatibility and equals
+        balance_cents.
+      properties:
+        balance_minor:
+          type: integer
+          deprecated: true
+          description: Backward-compatible alias of balance_cents.
+          example: 6500
+        balance_cents:
+          type: integer
+          description: Effective signed account balance in integer cents.
+          example: 6500
+        income_cents:
+          type: integer
+          minimum: 0
+          description: Sum of effective deposits in integer cents.
+          example: 10000
+        expense_cents:
+          type: integer
+          minimum: 0
+          description: Positive magnitude of effective withdrawals in integer cents.
+          example: 3500
+    Account:
+      allOf:
+        - type: object
+          required: [id, name, currency, archived]
+          properties:
+            id: { type: integer, minimum: 1 }
+            name: { type: string }
+            currency: { type: string, example: EUR }
+            archived: { type: boolean }
+        - { $ref: '#/components/schemas/AccountStatistics' }
+  responses:
+    Unauthorized: { description: Missing, expired, revoked, or invalid bearer token }
+    NotFound: { description: Resource absent or token lacks account access }
+    RateLimited: { description: Rate limit exceeded }
